@@ -74,6 +74,7 @@ module ibex_controller import ibex_pkg::*; #(
   input  logic                  mem_resp_intg_err_i,
   input  logic                  lsu_err_is_cheriot_i,
   output logic                  wb_exception_o,          // Instruction in WB taking an exception
+  output logic                  wb_exception_reg_o,      // Same, without the current response
   output logic                  id_exception_o,          // Instruction in ID taking an exception
   output logic                  id_exception_nc_o,       // no-cheriot
 
@@ -337,6 +338,9 @@ module ibex_controller import ibex_pkg::*; #(
     // Instruction in writeback is generating an exception so instruction in ID must not execute
     assign wb_exception_o = load_err_q | store_err_q | load_err_i | store_err_i
                           | ((cheriot_enable_i == IbexMuBiOn) & cheriot_wb_err_i);
+    // Registered terms only: no path from the data response of the current cycle
+    assign wb_exception_reg_o = load_err_q | store_err_q
+                              | ((cheriot_enable_i == IbexMuBiOn) & cheriot_wb_err_i);
   end else begin : g_no_wb_exceptions
     always_comb begin
       instr_fetch_err_prio = 0;
@@ -370,6 +374,7 @@ module ibex_controller import ibex_pkg::*; #(
       end
     end
     assign wb_exception_o = 1'b0;
+    assign wb_exception_reg_o = 1'b0;
   end
 
   `ASSERT_IF(IbexExceptionPrioOnehot,

@@ -204,6 +204,7 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
   // cheriot signals
   output logic                      cheriot_exec_id_o,
   output logic                      cheriot_exec_id_spec_o,
+  output logic                      cheriot_exec_id_mem_o,
   output logic                      instr_is_cheriot_id_o,
   output logic                      instr_is_rv32lsu_id_o,
   output logic [11:0]               cheriot_imm12_o,
@@ -241,6 +242,8 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
   logic        wfi_insn_dec;
 
   logic        wb_exception;
+  logic        wb_exception_reg;
+  logic        instr_executing_mem;
   logic        unused_id_exception;
   logic        id_exception_nc;
 
@@ -669,6 +672,7 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
     .mem_resp_intg_err_i  (mem_resp_intg_err),
     .store_err_i          (lsu_store_err_i),
     .wb_exception_o       (wb_exception),
+    .wb_exception_reg_o   (wb_exception_reg),
     .id_exception_o       (unused_id_exception),
     .id_exception_nc_o    (id_exception_nc),
 
@@ -729,8 +733,9 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
 
   assign multdiv_en_dec   = mult_en_dec | div_en_dec;
 
-  // note data_req_allowed is already part of instr_executing
-  assign lsu_req         = instr_executing ? data_req_allowed & lsu_req_dec  : 1'b0;
+  // The data request uses instr_executing_mem, which has no path from the data response of the
+  // current cycle (with a writeback stage)
+  assign lsu_req         = instr_executing_mem ? data_req_allowed & lsu_req_dec  : 1'b0;
   assign mult_en_id      = instr_executing ? mult_en_dec                     : 1'b0;
   assign div_en_id       = instr_executing ? div_en_dec                      : 1'b0;
 
@@ -1015,8 +1020,13 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
     logic rf_rd_b_hz;
 
     logic outstanding_memory_access;
+    logic outstanding_wb;
+    logic mem_instr;
+    logic instr_executing_other;
+    logic cheriot_exec_id_other;
 
     logic instr_kill;
+    logic instr_kill_mem;
 
     assign multicycle_done = (lsu_req_dec | cheriot_lsu_req_dec) ? ~stall_mem : ex_valid_all;
 
@@ -1024,8 +1034,14 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
     assign outstanding_memory_access = (outstanding_load_wb_i | outstanding_store_wb_i) &
                                        ~lsu_resp_valid_i;
 
-    // Can start a new memory access if any previous one has finished or is finishing
-    assign data_req_allowed = ~outstanding_memory_access;
+    // A load or store in ID waits until the access in writeback has left writeback, also when
+    // its response arrives in this cycle. This costs one cycle between two back-to-back memory
+    // instructions and removes the path from the data response to the next data request.
+    assign outstanding_wb = outstanding_load_wb_i | outstanding_store_wb_i;
+    assign mem_instr      = lsu_req_dec | cheriot_lsu_req_dec;
+
+    // Can start a new memory access once any previous one has left writeback
+    assign data_req_allowed = ~outstanding_wb;
 
     // Instruction won't execute because:
     // - There is a pending exception in writeback
@@ -1043,6 +1059,13 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
                         wb_exception      |
                         id_exception_nc   |   // exclude cheriot EX exceptions
                         ~controller_run;
+
+    // For loads and stores: a response error of this cycle is left out. It belongs to the access
+    // in writeback, and the instruction in ID is held by outstanding_wb in that cycle anyway.
+    assign instr_kill_mem = instr_fetch_err_i |
+                            wb_exception_reg  |
+                            id_exception_nc   |
+                            ~controller_run;
 
     // With writeback stage instructions must be prevented from executing if there is:
     // - A load hazard
@@ -1065,23 +1088,41 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
                                   controller_run     &
                                   ~stall_ld_hz;
 
-    assign instr_executing = instr_valid_i              &
-                             ~instr_kill                &
-                             ~stall_ld_hz               &
-                             ~outstanding_memory_access;
+    assign instr_executing_other = instr_valid_i              &
+                                   ~instr_kill                &
+                                   ~stall_ld_hz               &
+                                   ~outstanding_memory_access;
+
+    assign instr_executing_mem = instr_valid_i     &
+                                 ~instr_kill_mem   &
+                                 ~stall_ld_hz      &
+                                 ~outstanding_wb;
+
+    assign instr_executing = mem_instr ? instr_executing_mem : instr_executing_other;
 
     // allowing a cheriot instruction to start execution - valid instruction not stalled by WB/hz
     // note we can't use instr_kill here since it includes id_exception (cheriot_ex_err),
     // which causes a
     // comb loop.
 
-    assign cheriot_exec_id_o = (cheriot_enable_i == IbexMuBiOn) & instr_valid_i &
-                               ~instr_fetch_err_i     &
-                               instr_is_legal_cheriot &
-                               controller_run         &
-                               ~wb_exception          &
-                               ~stall_ld_hz           &
-                               ~outstanding_memory_access;
+    assign cheriot_exec_id_other = (cheriot_enable_i == IbexMuBiOn) & instr_valid_i &
+                                   ~instr_fetch_err_i     &
+                                   instr_is_legal_cheriot &
+                                   controller_run         &
+                                   ~wb_exception          &
+                                   ~stall_ld_hz           &
+                                   ~outstanding_memory_access;
+
+    // For capability loads and stores, see instr_executing_mem
+    assign cheriot_exec_id_mem_o = (cheriot_enable_i == IbexMuBiOn) & instr_valid_i &
+                                   ~instr_fetch_err_i     &
+                                   instr_is_legal_cheriot &
+                                   controller_run         &
+                                   ~wb_exception_reg      &
+                                   ~stall_ld_hz           &
+                                   ~outstanding_wb;
+
+    assign cheriot_exec_id_o = mem_instr ? cheriot_exec_id_mem_o : cheriot_exec_id_other;
 
     // CHERIoT-qualified speculative execution, used only for fetch redirects.
     assign cheriot_exec_id_spec_o = (cheriot_enable_i == IbexMuBiOn) &
@@ -1105,8 +1146,9 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
 
     // For pipeline timing/stalling, we treat cheriot data load/stores the same as
     // legacy RV32 load/stores
-    assign stall_mem = instr_valid_i & (outstanding_memory_access |
-                                        ((lsu_req_dec | cheriot_lsu_req_dec) & ~lsu_req_done_i));
+    assign stall_mem = instr_valid_i &
+                       ((mem_instr ? outstanding_wb : outstanding_memory_access) |
+                        (mem_instr & ~lsu_req_done_i));
 
     // If we stall a load in ID for any reason, it must not make an LSU request
     // (otherwise we might issue two requests for the same instruction)
@@ -1170,7 +1212,9 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
     // Without writeback stage any valid instruction that hasn't seen an error will execute
     assign instr_executing_spec   = instr_valid_i & ~instr_fetch_err_i & controller_run;
     assign instr_executing        = instr_executing_spec;
+    assign instr_executing_mem    = instr_executing;
     assign cheriot_exec_id_o      = (cheriot_enable_i == IbexMuBiOn) & instr_executing;
+    assign cheriot_exec_id_mem_o  = cheriot_exec_id_o;
     assign cheriot_exec_id_spec_o = cheriot_exec_id_o;
 
     `ASSERT(IbexStallIfValidInstrNotExecuting,
@@ -1207,7 +1251,7 @@ module ibex_id_stage import ibex_cheriot_pkg::*; #(
     assign unused_rf_write_wb          = rf_write_wb_i;
     assign unused_outstanding_load_wb  = outstanding_load_wb_i;
     assign unused_outstanding_store_wb = outstanding_store_wb_i;
-    assign unused_wb_exception         = wb_exception;
+    assign unused_wb_exception         = wb_exception ^ wb_exception_reg;
     assign unused_rf_wdata_fwd_wb      = rf_wdata_fwd_wb_i;
 
     logic unused_cheriot_wb_signals;
