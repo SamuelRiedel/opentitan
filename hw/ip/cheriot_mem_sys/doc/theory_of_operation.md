@@ -115,7 +115,10 @@ A write forks into its data write and its tag update independently. If one of th
 receives `d_error`, but the other half is not undone: a failed data write still updates the tag, and
 a failed tag update leaves the old tag next to the new data. Software must treat a location whose
 store was answered with an error as holding a stale tag. A capability store to the NVM is the
-exception: its tag is only written once the store is verified.
+exception: its tag is only written once the store is verified. A tag update whose meta word read
+succeeds but whose write-back fails is not answered with an error: the
+[RMW filter](#rmw-filter) posts the write-back after the answer, and such a fault only raises the
+`fatal_fault` alert.
 
 ### Write-to-Read-and-Compare Filter (WTRC)
 
@@ -135,7 +138,7 @@ NVM's response:
 | Word | Answer |
 |------|--------|
 | W0 | `AccessAck`; `d_error` if the NVM read failed, the store is not a full-word `PutFullData`, is out of sequence, or its data or data integrity differ from the NVM's. |
-| W1 | If W1 and W0 both matched, W1's NVM response turns into the capability's tag write towards the meta port (ahead of any lookup); the tag filter joins a local `AccessAck` with the tag write's response, so W1 carries its error. Otherwise `AccessAck` with `d_error`, and no tag write. |
+| W1 | If W1 and W0 both matched, W1's NVM response turns into the capability's tag write towards the meta port (ahead of any lookup); the tag filter joins a local `AccessAck` with the tag write's response, so W1 carries its error (an error of reading the tag word; a failed write-back of it only raises `fatal_fault`, see [RMW Filter](#rmw-filter)). Otherwise `AccessAck` with `d_error`, and no tag write. |
 
 A capability store that fails leaves the tag as it was and changes nothing else. Its answer is a
 bus error, never an alert: software can store anything to the NVM.
@@ -176,35 +179,41 @@ one, and `NoReqBeforeTagWr_A` asserts it.
 ### RMW Filter
 
 Because tags are bit-granular, a tag write cannot be a plain TL-UL write. The RMW filter turns each
-access into meta SRAM traffic with a five-state FSM:
+access into meta SRAM traffic with a four-state FSM:
 
 | State | Behaviour |
 |-------|-----------|
 | `Passthrough`  | A read is forwarded and the tag bit is picked out of the response word. A write is turned into a `Get` of the meta word and the FSM advances to `Fill`. |
-| `Fill`         | The meta word response arrives and is always taken and captured. If the stored tag bit already equals the tag to be written, or the response carries `d_error`, the FSM advances to `SkipAck`, else to `WriteBackReq`. |
-| `SkipAck`      | The captured read response is converted into an `AccessAck` towards the core and the FSM returns to `Passthrough`. |
+| `Fill`         | The meta word read is converted into an `AccessAck` towards the core, whatever it holds. When the core takes it, the word is captured, and the FSM returns to `Passthrough` if the stored tag bit already equals the tag to be written or the read carries `d_error`, else it advances to `WriteBackReq`. |
 | `WriteBackReq` | The captured word with the tag bit modified is written back with `PutFullData` and freshly computed command and data integrity. |
-| `WriteBackAck` | The write response is forwarded to the core and the FSM returns to `Passthrough`. |
+| `WriteBackAck` | The write response is consumed by the filter, not forwarded, and the FSM returns to `Passthrough`. |
 
 Skipping the write-back is the common case and keeps pressure off the shared meta SRAM: it costs one
 meta SRAM read per 32-bit store, and a read plus a write only when the tag actually changes.
 
 The meta SRAM delivers its read data late in the cycle, so the write-back decision, which depends on
 the response's data and `d_error`, only selects the next state: no handshake of the filter depends
-on the payload of a meta SRAM response in the cycle it arrives. A tag update that skips the
-write-back is therefore answered one cycle after its meta word arrives, and the filter takes the
-next request one cycle later than it would if it answered in the arrival cycle. A tag update that
-writes back is not delayed, as its write is issued in the cycle after the meta word arrives either
-way. Reads are not affected.
+on the payload of a meta SRAM response in the cycle it arrives. Every tag update is therefore
+answered with its meta word read, and a write-back is posted after the answer. The filter takes no
+new request until the posted write-back is answered, so every later access to the meta word, from
+either tag filter, sees the update, and a request directly behind a tag update is taken in the same
+cycle as if the tag update had been answered with its write-back.
+
+A posted write-back cannot report its own errors to the core. An error of the meta word read
+(`d_error`) is still answered to the core and suppresses the write-back. A `d_error`, response
+integrity or response data integrity fault of the write-back's response is only reported on the
+filter's error outputs, which raise the `fatal_fault` alert, while the core has already received an
+`AccessAck` without `d_error` for the tag update; the store is then answered as if its tag had been
+written. The tag of the store may be stale, and the alert escalates.
 
 The filter checks the response integrity and response data integrity of every meta SRAM response
 and separately reports `d_error`.
 
 The filter holds the state of a single operation, so it takes a new request only while no
-operation is unanswered, or in the cycle a read is answered. This keeps back-to-back reads at one
+operation is unfinished, or in the cycle a read is answered. This keeps back-to-back reads at one
 per cycle, at the cost of a combinational path from the valid of a meta SRAM response to the
-acceptance of the next request. The meta SRAM reads and writes it issues for a write carry the requester's
-`a_source`, so every answer returns to the tag filter that sent the request.
+acceptance of the next request. The meta SRAM reads and writes it issues for a write carry the
+requester's `a_source`, so every answer returns to the tag filter that sent the request.
 
 The RMW filter serves two tag filters, the core's and the revocation engine's: a `cheriot_socket_m1`
 arbitrates their meta ports, carrying the tag and bit select sideband, onto the single RMW filter,
@@ -220,8 +229,9 @@ in a tagged region (`MainSramBaseAddr` up to `MainSramTopAddr`, or `NvmBaseAddr`
 `TBRE_REGWEN` unchanged and sets `TBRE_STATUS.start_err`, which stays set until software writes 1 to
 it.
 While the engine is active, from the cycle after a taken start until every capability of the sweep
-is resolved, `TBRE_REGWEN` is low and locks the three registers; `TBRE_STATUS.busy` follows one
-cycle later. The register interface takes a request at most every other cycle, so a read issued
+is resolved and a tag write-back the RMW filter posted while the engine was running is answered (so
+that its errors count against the sweep), `TBRE_REGWEN` is low and locks the three registers;
+`TBRE_STATUS.busy` follows one cycle later. The register interface takes a request at most every other cycle, so a read issued
 right after a start already sees the sweep in both. When the engine stops being active, the
 `tbre_done` interrupt is raised.
 
@@ -391,10 +401,10 @@ a request propagates combinationally from `cored_tl_d` through the tag filter, t
 `meta_sram_tl`, and the response propagates back the same way. The revocation engine's tag filter
 joins the same path at the `cheriot_socket_m1`, and its TRVK filter reaches `meta_sram_tl` through
 its own access checker. This keeps the latency overhead of CHERIoT mode at zero cycles for reads,
-but places the meta SRAM path on the critical path. The RMW filter decides on a tag write-back from
-registered meta data only, so a write whose tag is unchanged waits one cycle in its `SkipAck` state
-(see [RMW Filter](#rmw-filter)) and its tag answer, joined with the data answer, arrives a cycle
-after the meta word.
+but places the meta SRAM path on the critical path. The RMW filter answers every tag update with its
+meta word read and posts a needed write-back after the answer (see [RMW Filter](#rmw-filter)), so
+the answer of a write does not wait for the write-back, and the meta read data does not reach any
+handshake in the cycle it arrives.
 
 The design provisions optional pipeline cuts in front of the access checkers to break that path, at
 the cost of two extra cycles per meta SRAM access. They are not implemented yet.

@@ -176,6 +176,10 @@ module cheriot_mem_sys_core
   logic rmw_rsp_intg_err;
   logic rmw_dev_err;
 
+  // A write-back the RMW filter posted after answering its tag update is unanswered
+  logic rmw_wb_issued_q;
+  logic rmw_wb_pending;
+
   tlul_pkg::tl_h2d_t tags_tl_h2d;
   tlul_pkg::tl_d2h_t tags_tl_d2h;
 
@@ -641,7 +645,28 @@ module cheriot_mem_sys_core
                           ((tbre_num_caps_i.q == '0) || !tbre_in_range ||
                            !prim_mubi_pkg::mubi4_test_true_strict(cheriot_ena[EnaTbreStartIdx]));
 
-  assign tbre_active                = tbre_valid_q || tbre_busy;
+  // The RMW filter answers a tag update with its meta word read and posts the write-back after, so
+  // the engine may finish before the write-back of its last tag clear is answered. The sweep stays
+  // active until then, so that an error of that write-back still counts against the sweep. The only
+  // writes the RMW filter issues towards the meta SRAM are its write-backs.
+  assign rmw_wb_pending = (tags_tl_h2d.a_valid && (tags_tl_h2d.a_opcode != tlul_pkg::Get)) ||
+                          rmw_wb_issued_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_rmw_wb_issued_store
+    if (!rst_ni) begin
+      rmw_wb_issued_q <= 1'b0;
+    end else begin
+      if (tags_tl_h2d.a_valid && (tags_tl_h2d.a_opcode != tlul_pkg::Get) &&
+          tags_tl_d2h.a_ready) begin
+        rmw_wb_issued_q <= 1'b1;
+      end else if (tags_tl_d2h.d_valid && tags_tl_h2d.d_ready) begin
+        rmw_wb_issued_q <= 1'b0;
+      end
+    end
+  end
+
+  assign tbre_active                = tbre_valid_q || tbre_busy ||
+                                      (tbre_active_q && rmw_wb_pending);
   assign tbre_status_o.busy.de      = 1'b1;
   assign tbre_status_o.busy.d       = tbre_active;
   assign tbre_status_o.start_err.de = tbre_start_err_q;
