@@ -353,6 +353,8 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
 
   logic        lsu_resp_valid;
   logic        lsu_resp_err;
+  logic        lsu_resp_err_reg;
+  logic        lsu_resp_intg_err_alert;
 
   // Signals between instruction core interface and pipe (if and id stages)
   logic        instr_req_int;          // Id stage asserts a req to instruction core interface
@@ -435,6 +437,7 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   logic                   instr_is_rv32lsu_id;
   logic                   cheriot_exec_id;
   logic                   cheriot_exec_id_spec;
+  logic                   cheriot_exec_id_mem;
   logic [11:0]            cheriot_imm12;
   logic [19:0]            cheriot_imm20;
   logic [20:0]            cheriot_imm21;
@@ -765,6 +768,7 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
     .lsu_sign_ext_o(rv32_lsu_sign_ext),  // to load store unit
     .lsu_wdata_o   (rv32_lsu_wdata),  // to load store unit
     .lsu_req_done_i(lsu_req_done),  // from load store unit
+    .lsu_resp_err_reg_i(lsu_resp_err_reg),  // from load store unit
 
     .lsu_addr_incr_req_i(rv32_lsu_addr_incr_req),
     .lsu_addr_last_i    (rv32_lsu_addr_last),
@@ -834,6 +838,7 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
 
     .cheriot_exec_id_o       (cheriot_exec_id),
     .cheriot_exec_id_spec_o  (cheriot_exec_id_spec),
+    .cheriot_exec_id_mem_o   (cheriot_exec_id_mem),
     .instr_is_cheriot_id_o   (instr_is_cheriot_id),
     .instr_is_rv32lsu_id_o   (instr_is_rv32lsu_id),
     .cheriot_imm12_o         (cheriot_imm12),
@@ -934,6 +939,7 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
       .branch_target_o         (branch_target_ex_cheriot),
       .cheriot_exec_id_i       (cheriot_exec_id),
       .cheriot_exec_id_spec_i  (cheriot_exec_id_spec),
+      .cheriot_exec_id_mem_i   (cheriot_exec_id_mem),
       .instr_valid_i           (instr_valid_id),
       .instr_first_cycle_i     (instr_first_cycle_id),
       .instr_is_cheriot_i      (instr_is_cheriot_id),
@@ -1056,7 +1062,8 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
                                       (^rf_wcap_fwd_wb) | (^cheriot_cap_field_sel) |
                                       (^cheriot_adder_a_sel) | (^cheriot_adder_b_sel) |
                                       (^cheriot_setaddr_sel) | (^cheriot_setbounds_sel) |
-                                      (^rf_rcap_a) | (^rf_rcap_b) | cheriot_exec_id_spec;
+                                      (^rf_rcap_a) | (^rf_rcap_b) | cheriot_exec_id_spec |
+                                      cheriot_exec_id_mem;
   end
 
   /////////////////////
@@ -1112,13 +1119,16 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
 
     .lsu_req_done_o   (lsu_req_done),
     .lsu_resp_valid_o (lsu_resp_valid),
+    .lsu_resp_err_reg_o(lsu_resp_err_reg),
 
     // exception signals
     .load_err_o           (lsu_load_err_raw),
     .load_resp_intg_err_o (lsu_load_resp_intg_err),
     .store_err_o          (lsu_store_err_raw),
     .store_resp_intg_err_o(lsu_store_resp_intg_err),
+    .resp_intg_err_alert_o(lsu_resp_intg_err_alert),
     .lsu_err_is_cheriot_o (lsu_err_is_cheriot),
+    .lsu_resp_err_taken_i (lsu_resp_err),
 
     .busy_o(lsu_busy),
 
@@ -1357,8 +1367,8 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   // Major internal alert - core is unrecoverable
   assign alert_major_internal_o = rf_ecc_err_comb | pc_mismatch_alert | csr_shadow_err |
                                   cheriot_fatal_err | cheriot_enable_mubi_err;
-  // Major bus alert
-  assign alert_major_bus_o = lsu_load_resp_intg_err | lsu_store_resp_intg_err | instr_intg_err;
+  // Major bus alert, also for the responses the LSU discards after an imprecise bus error
+  assign alert_major_bus_o = lsu_resp_intg_err_alert | instr_intg_err;
 
   // Explicit INC_ASSERT block to avoid unused signal lint warnings where asserts are not included
   `ifdef INC_ASSERT
@@ -1402,8 +1412,10 @@ module ibex_core import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
     `ASSERT(NoMemRFWriteWithoutPendingLoad, rf_we_lsu |-> outstanding_load_id, clk_i, !rst_ni)
   end
 
+  // After an imprecise bus error the LSU discards the responses of the flushed instruction
   `ASSERT(NoMemResponseWithoutPendingAccess,
-    data_rvalid_i |-> outstanding_load_resp | outstanding_store_resp, clk_i, !rst_ni)
+    data_rvalid_i |-> outstanding_load_resp | outstanding_store_resp |
+                      load_store_unit_i.resp_discard, clk_i, !rst_ni)
 
 
   // Keep track of the PC last seen in the ID stage when fetch is disabled

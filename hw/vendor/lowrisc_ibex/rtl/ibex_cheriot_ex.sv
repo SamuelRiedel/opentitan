@@ -41,6 +41,7 @@ module ibex_cheriot_ex import ibex_cheriot_pkg::*; import ibex_pkg::*; #(
   // Interface to ID stage control logic
   input  logic                   cheriot_exec_id_i,
   input  logic                   cheriot_exec_id_spec_i, // speculative, only for branch_req_spec_o
+  input  logic                   cheriot_exec_id_mem_i,  // only for the LSU request
   input  logic                   instr_first_cycle_i,   // 1st exec cycle allowing lsu_req
 
   // inputs from decoder
@@ -560,13 +561,16 @@ module ibex_cheriot_ex import ibex_cheriot_pkg::*; import ibex_pkg::*; #(
     // till WB is ready (lsu_resp for the previous isntr)
     logic unused_instr_first_cycle;
     assign unused_instr_first_cycle = instr_first_cycle_i;  // not needed with WB stage
-    assign cheriot_lsu_req = is_cap & cheriot_exec_id_i;
+    // cheriot_exec_id_mem_i has no path from the data response of the current cycle. A request
+    // sent while cheriot_exec_id_i is low is killed by the LSU in the next cycle (imprecise bus
+    // error), all architectural effects still use cheriot_exec_id_i.
+    assign cheriot_lsu_req = is_cap & cheriot_exec_id_mem_i;
   end else begin : gen_lsu_req_no_wb_stage
     // no WB stage, only assert req in the first_cycle phase of the instruction
     // (consistent with the RV32 load/store instructions)
     // Here instruction won't complete till lsu_resp_valid in this case,
     // keeping lsu_req asserted causes problem as LSU sees it as a new request
-    assign cheriot_lsu_req = is_cap & cheriot_exec_id_i & instr_first_cycle_i;
+    assign cheriot_lsu_req = is_cap & cheriot_exec_id_mem_i & instr_first_cycle_i;
   end
 
   assign cheriot_lsu_we     = is_store_cap;
