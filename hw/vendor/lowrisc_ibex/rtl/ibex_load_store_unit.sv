@@ -67,13 +67,18 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
                                              // response)                        -> to ID/EX
 
   output logic         lsu_resp_valid_o,     // LSU has response from transaction -> to ID/EX & WB
+  output logic         lsu_resp_err_reg_o,   // response of this cycle is an error known from
+                                             // flops (PMP, CHERIoT)             -> to ID/EX
 
   // exception signals
   output logic         load_err_o,
   output logic         load_resp_intg_err_o,
   output logic         store_err_o,
   output logic         store_resp_intg_err_o,
+  output logic         resp_intg_err_alert_o, // integrity error on any response, also discarded
   output logic         lsu_err_is_cheriot_o,
+  input  logic         lsu_resp_err_taken_i,  // core takes an exception for this cycle's
+                                              // load_err_o/store_err_o
 
   output logic         busy_o,
 
@@ -128,6 +133,17 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   logic         cap_lsw_err_q;
   logic [31:0]  cap_lsw_data_q;
   logic         cap_lsw_tag_q;
+
+  // Imprecise bus errors: to keep data_err_i/data_rdata_i out of the request path, the next load
+  // or store can put its request on the bus in the cycle in which the access in writeback gets its
+  // error response. The core then takes the exception and flushes that instruction, so its request
+  // is killed in the next cycle (err_kill_q) and the responses of whatever was granted are dropped
+  // (resp_discard) before the LSU accepts a new request.
+  logic         err_kill_q;
+  logic         discard_q, discard_d;
+  logic         resp_discard;
+  logic [1:0]   bus_outstanding_q, bus_outstanding_d;
+  logic         data_rvalid;     // data_rvalid_i without the responses being discarded
 
   assign data_addr   = adder_result_ex_i;
   assign data_offset = ((BaseIsa == BaseIsaRV32IorCHERIoT) &
@@ -257,12 +273,15 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   // errors, mtval needs the (first) failing address.  Where an aligned access or the first half of
   // a misaligned access sees an error provide the calculated access address. For the second half of
   // a misaligned access provide the word aligned address of the second half.
+  // A request granted in the cycle of an error response that the core takes an exception for
+  // belongs to an instruction that is being flushed. It must not overwrite the failing address,
+  // which the controller reads for mtval in the next cycle.
   assign addr_last_d = addr_incr_req_o ? data_addr_w_aligned : data_addr;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       addr_last_q <= '0;
-    end else if (addr_update) begin
+    end else if (addr_update && !lsu_resp_err_taken_i) begin
       addr_last_q <= addr_last_d;
     end
   end
@@ -397,6 +416,44 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
     assign data_intg_err = 1'b0;
   end
 
+  ////////////////////////////////////
+  // Kill after imprecise bus error //
+  ////////////////////////////////////
+
+  // Bus requests that were granted and have not seen their response yet. At most two can be
+  // outstanding (both halves of a misaligned or capability access); the counter saturates so that
+  // protocol violations cannot make it wrap.
+  always_comb begin
+    bus_outstanding_d = bus_outstanding_q;
+    if (data_req_o && !data_pmp_err_i && data_gnt_i && !data_rvalid_i) begin
+      if (bus_outstanding_q != 2'd3) bus_outstanding_d = bus_outstanding_q + 2'd1;
+    end else if (!(data_req_o && !data_pmp_err_i && data_gnt_i) && data_rvalid_i) begin
+      if (bus_outstanding_q != 2'd0) bus_outstanding_d = bus_outstanding_q - 2'd1;
+    end
+  end
+
+  // err_kill_q is set in the cycle after the core has taken an exception for an error response.
+  // The instruction in ID/EX may have sent a request in the error cycle; it is now being flushed.
+  // Whatever it has been granted so far is still outstanding (the instruction in writeback has
+  // seen its last response) and is discarded, also a response arriving in the err_kill_q cycle
+  // itself. No new request is accepted until all of them have arrived, so later responses still
+  // match their requests by order. Both resp_discard and the request gating depend on flops only.
+  assign resp_discard = err_kill_q | discard_q;
+  assign discard_d    = resp_discard & (bus_outstanding_d != 2'd0);
+  assign data_rvalid  = data_rvalid_i & ~resp_discard;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      err_kill_q        <= 1'b0;
+      discard_q         <= 1'b0;
+      bus_outstanding_q <= 2'd0;
+    end else begin
+      err_kill_q        <= lsu_resp_err_taken_i;
+      discard_q         <= discard_d;
+      bus_outstanding_q <= bus_outstanding_d;
+    end
+  end
+
   /////////////
   // LSU FSM //
   /////////////
@@ -406,11 +463,15 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
       ((lsu_type_i == 2'b00) && (data_offset != 2'b00)) || // misaligned word access
       ((lsu_type_i == 2'b01) && (data_offset == 2'b11));   // misaligned half-word access
 
+  // No new request while responses of a killed request are still being discarded
+  logic lsu_req;
+  assign lsu_req = lsu_req_i & ~resp_discard;
+
   if (BaseIsa == BaseIsaRV32IorCHERIoT) begin : gen_cheriot_req
-    assign cpu_req_valid = lsu_req_i & ~((cheriot_enable_i == IbexMuBiOn) & lsu_cheriot_err_i);
-    assign cpu_req_erred = lsu_req_i &  (cheriot_enable_i == IbexMuBiOn) & lsu_cheriot_err_i;
+    assign cpu_req_valid = lsu_req & ~((cheriot_enable_i == IbexMuBiOn) & lsu_cheriot_err_i);
+    assign cpu_req_erred = lsu_req &  (cheriot_enable_i == IbexMuBiOn) & lsu_cheriot_err_i;
   end else begin : gen_no_cheriot_req
-    assign cpu_req_valid = lsu_req_i;
+    assign cpu_req_valid = lsu_req;
     assign cpu_req_erred = 1'b0;
     logic unused_lsu_cheriot_err;
     assign unused_lsu_cheriot_err = lsu_cheriot_err_i;
@@ -521,12 +582,12 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
         addr_incr_req_o = 1'b1;
 
         // first part rvalid is received, or gets a PMP error
-        if (data_rvalid_i || pmp_err_q) begin
+        if (data_rvalid || pmp_err_q) begin
           // Update the PMP error for the second part
           pmp_err_d = data_pmp_err_i;
           // Record the error status of the first part
           lsu_err_d = data_bus_err_i | pmp_err_q;
-          lsu_intg_err_d = data_intg_err & data_rvalid_i;
+          lsu_intg_err_d = data_intg_err & data_rvalid;
           // Capture the first rdata for loads
           rdata_update = ~data_we_q;
           // If already granted, wait for second rvalid
@@ -563,7 +624,7 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
         // second address can be captured correctly for mtval and PMP checking)
         addr_incr_req_o = 1'b1;
         // Wait for the first rvalid, second request is already granted
-        if (data_rvalid_i) begin
+        if (data_rvalid) begin
           // Update the pmp error for the second part
           pmp_err_d = data_pmp_err_i;
           // The first part cannot see a PMP error in this state
@@ -597,10 +658,10 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
           addr_incr_req_o = 1'b1;
           data_req_o      = 1'b1;
           // The first word may arrive before the second grant
-          if (data_rvalid_i) begin
+          if (data_rvalid) begin
             lsu_intg_err_d = data_intg_err;
           end
-          if (data_gnt_i && (data_rvalid_i || (cap_rx_fsm_q == CRX_WAIT_RESP2))) begin
+          if (data_gnt_i && (data_rvalid || (cap_rx_fsm_q == CRX_WAIT_RESP2))) begin
             ls_fsm_ns = IDLE;
           end else if (data_gnt_i) begin
             ls_fsm_ns = CTX_WAIT_RESP;
@@ -614,7 +675,7 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
         if (cheriot_enable_i == IbexMuBiOn) begin
           addr_incr_req_o = 1'b1;
           data_req_o      = 1'b0;
-          if (data_rvalid_i) begin
+          if (data_rvalid) begin
             lsu_intg_err_d = data_intg_err;
             ls_fsm_ns = IDLE;
           end
@@ -627,6 +688,25 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
         ls_fsm_ns = IDLE;
       end
     endcase
+
+    // The instruction that owns the current request is being flushed (see err_kill_q): withdraw a
+    // request that has not been granted yet, do not send the second half of a split access and
+    // forget any error it has recorded, so none of it produces a response.
+    if (err_kill_q) begin
+      ls_fsm_ns           = IDLE;
+      data_req_o          = 1'b0;
+      addr_incr_req_o     = 1'b0;
+      handle_misaligned_d = 1'b0;
+      pmp_err_d           = 1'b0;
+      lsu_err_d           = 1'b0;
+      lsu_intg_err_d      = 1'b0;
+      cheriot_err_d       = 1'b0;
+      addr_update         = 1'b0;
+      ctrl_update         = 1'b0;
+      rdata_update        = 1'b0;
+      perf_load_o         = 1'b0;
+      perf_store_o        = 1'b0;
+    end
   end
 
   always_comb begin
@@ -637,20 +717,26 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
         if ((BaseIsa == BaseIsaRV32IorCHERIoT) & (cheriot_enable_i == IbexMuBiOn) & lsu_go_goodcap)
           cap_rx_fsm_d = CRX_WAIT_RESP1;
       CRX_WAIT_RESP1:
-        if (data_rvalid_i) cap_rx_fsm_d = CRX_WAIT_RESP2;
+        if (data_rvalid) cap_rx_fsm_d = CRX_WAIT_RESP2;
       CRX_WAIT_RESP2:
-        if (data_rvalid_i && lsu_go_goodcap)
+        if (data_rvalid && lsu_go_goodcap)
           cap_rx_fsm_d = CRX_WAIT_RESP1;
-        else if (data_rvalid_i) cap_rx_fsm_d = CRX_IDLE;
+        else if (data_rvalid) cap_rx_fsm_d = CRX_IDLE;
       default: cap_rx_fsm_d = CRX_IDLE;
     endcase
+
+    // Capability words of a killed request are discarded
+    if (err_kill_q) begin
+      cap_rx_fsm_d = CRX_IDLE;
+    end
   end
 
   // we assume ctrl will be held till req_done asserted
   // (once req captured in IDLE, it can be deasserted)
+  // A request killed by err_kill_q is not done: its instruction is flushed instead.
   logic lsu_req_done;
 
-  assign lsu_req_done   = (lsu_go | (ls_fsm_cs != IDLE)) & (ls_fsm_ns == IDLE);
+  assign lsu_req_done   = (lsu_go | (ls_fsm_cs != IDLE)) & (ls_fsm_ns == IDLE) & ~err_kill_q;
   assign lsu_req_done_o = lsu_req_done;
 
   // registers for FSM
@@ -690,13 +776,13 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
       end
 
       if ((BaseIsa == BaseIsaRV32IorCHERIoT) & (cheriot_enable_i == IbexMuBiOn) &&
-          (cap_rx_fsm_q == CRX_WAIT_RESP1) && data_rvalid_i && (~data_we_q)) begin
+          (cap_rx_fsm_q == CRX_WAIT_RESP1) && data_rvalid && (~data_we_q)) begin
         cap_lsw_data_q <= data_rdata_i[31:0];
         cap_lsw_tag_q  <= data_tag_i;
       end
 
       if ((BaseIsa == BaseIsaRV32IorCHERIoT) & (cheriot_enable_i == IbexMuBiOn) &&
-          (cap_rx_fsm_q == CRX_WAIT_RESP1) && data_rvalid_i) begin
+          (cap_rx_fsm_q == CRX_WAIT_RESP1) && data_rvalid) begin
         cap_lsw_err_q <= data_bus_err_i;
       end
 
@@ -707,12 +793,14 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   // Outputs //
   /////////////
 
+  // err_kill_q suppresses the PMP or CHERIoT error response of a killed request (data_rvalid
+  // already excludes the bus responses being discarded)
   logic all_resp;
-  assign lsu_resp_valid_o   = all_resp & (ls_fsm_cs == IDLE);
+  assign lsu_resp_valid_o   = all_resp & (ls_fsm_cs == IDLE) & ~err_kill_q;
 
   // this goes to wb as rf_we_lsu, so needs to be gated when data needs to go back to EX
   // An integrity error on the first response of a split access also suppresses the write.
-  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid_i & ~data_or_pmp_err & ~data_we_q &
+  assign lsu_rdata_valid_o  = (ls_fsm_cs == IDLE) & data_rvalid & ~data_or_pmp_err & ~data_we_q &
                               ~data_intg_err & ~lsu_intg_err_q;
 
   // output to register file
@@ -720,19 +808,22 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
     assign data_or_pmp_err = lsu_err_q | data_bus_err_i | pmp_err_q |
                              ((cheriot_enable_i == IbexMuBiOn) &
                               (cheriot_err_q | (resp_is_cap_q & cap_lsw_err_q)));
-    assign all_resp        = data_rvalid_i | pmp_err_q |
+    assign all_resp        = data_rvalid | pmp_err_q |
                              ((cheriot_enable_i == IbexMuBiOn) & cheriot_err_q);
+    assign lsu_resp_err_reg_o = (ls_fsm_cs == IDLE) & ~err_kill_q &
+                                (pmp_err_q | ((cheriot_enable_i == IbexMuBiOn) & cheriot_err_q));
     assign lsu_rdata_o = ((cheriot_enable_i == IbexMuBiOn) & resp_is_cap_q) ?
                          cap_lsw_data_q : data_rdata_ext;
     assign lsu_rcap_o  = ((cheriot_enable_i == IbexMuBiOn) && resp_is_cap_q &&
-                          data_rvalid_i && (cap_rx_fsm_q == CRX_WAIT_RESP2) &&
+                          data_rvalid && (cap_rx_fsm_q == CRX_WAIT_RESP2) &&
                           (!data_or_pmp_err) && !(data_intg_err || lsu_intg_err_q)) ?
                          cheriot_mem_to_cap({data_tag_i, data_rdata_i[31:0]},
                              {cap_lsw_tag_q, cap_lsw_data_q}, resp_lc_clrperm_q) :
                          NULL_CAP;
   end else begin : gen_no_cap_rd
     assign data_or_pmp_err = lsu_err_q | data_bus_err_i | pmp_err_q;
-    assign all_resp        = data_rvalid_i | pmp_err_q;
+    assign all_resp        = data_rvalid | pmp_err_q;
+    assign lsu_resp_err_reg_o = (ls_fsm_cs == IDLE) & ~err_kill_q & pmp_err_q;
     assign lsu_rdata_o = data_rdata_ext;
     assign lsu_rcap_o  = NULL_CAP;
     logic unused_cap_rd_sigs;
@@ -771,18 +862,17 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   // Signal a load or store error depending on the transaction type outstanding
   assign load_err_o  = data_or_pmp_err & ~data_we_q & lsu_resp_valid_o;
   assign store_err_o = data_or_pmp_err &  data_we_q & lsu_resp_valid_o;
-  // Integrity errors are their own category for timing reasons. load_err_o is factored directly
-  // into data_req_o to enable synchronous exception on load errors without performance loss (An
-  // upcoming load cannot request until the current load has seen its response, so the earliest
-  // point the new request can be sent is the same cycle the response is seen). If load_err_o isn't
-  // factored into data_req_o there would have to be a stall cycle between all back to back loads.
-  // The data_intg_err signal is generated combinatorially from the incoming data_rdata_i. Were it
-  // to be factored into load_err_o there would be a feedthrough path from data_rdata_i to
-  // data_req_o which is undesirable.
+  // Integrity errors are their own category for timing reasons. The data_intg_err signal is
+  // generated combinatorially from the incoming data_rdata_i and goes to the NMI logic and the
+  // register file write enable only, never to data_req_o.
   // A first-response integrity error of a split access is reported again with the last response,
   // where the register write is suppressed. The controller ignores it while the NMI is pending.
-  assign load_resp_intg_err_o  = (data_intg_err | lsu_intg_err_q) & data_rvalid_i & ~data_we_q;
-  assign store_resp_intg_err_o = data_intg_err & data_rvalid_i & data_we_q;
+  // A discarded response has no architectural effect, so it does not raise the internal NMI. Its
+  // integrity is still checked: resp_intg_err_alert_o covers all responses for the major alert.
+  assign load_resp_intg_err_o  = (data_intg_err | lsu_intg_err_q) & data_rvalid & ~data_we_q;
+  assign store_resp_intg_err_o = data_intg_err & data_rvalid & data_we_q;
+  assign resp_intg_err_alert_o = ((data_intg_err | lsu_intg_err_q) & data_rvalid_i & ~data_we_q) |
+                                 (data_intg_err & data_rvalid_i & data_we_q);
 
   // Send to controller for mcause encoding.
   if (BaseIsa == BaseIsaRV32IorCHERIoT) begin : gen_cheriot_err
@@ -791,7 +881,8 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
     assign lsu_err_is_cheriot_o = 1'b0;
   end
 
-  assign busy_o = (ls_fsm_cs != IDLE);
+  // Discarding responses also keeps the LSU busy, the core must not sleep with requests in flight
+  assign busy_o = (ls_fsm_cs != IDLE) | resp_discard;
 
   //////////
   // FCOV //
@@ -808,9 +899,9 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   logic fcov_mis_bus_err_1_d, fcov_mis_bus_err_1_q;
 
   assign fcov_mis_rvalid_1 = ls_fsm_cs inside {WAIT_RVALID_MIS, WAIT_RVALID_MIS_GNTS_DONE} &&
-                                data_rvalid_i;
+                                data_rvalid;
 
-  assign fcov_mis_rvalid_2 = ls_fsm_cs inside {IDLE} && fcov_mis_2_en_q && data_rvalid_i;
+  assign fcov_mis_rvalid_2 = ls_fsm_cs inside {IDLE} && fcov_mis_2_en_q && data_rvalid;
 
   assign fcov_mis_2_en_d = fcov_mis_rvalid_2 ? 1'b0            :  // clr
                            fcov_mis_rvalid_1 ? 1'b1            :  // set
@@ -846,8 +937,8 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
   ////////////////
 
   // Selectors must be known/valid.
-  `ASSERT(IbexDataTypeKnown, (lsu_req_i | busy_o) |-> !$isunknown(lsu_type_i))
-  `ASSERT(IbexDataOffsetKnown, (lsu_req_i | busy_o) |-> !$isunknown(data_offset))
+  `ASSERT(IbexDataTypeKnown, (lsu_req_i | (ls_fsm_cs != IDLE)) |-> !$isunknown(lsu_type_i))
+  `ASSERT(IbexDataOffsetKnown, (lsu_req_i | (ls_fsm_cs != IDLE)) |-> !$isunknown(data_offset))
   `ASSERT_KNOWN(IbexRDataOffsetQKnown, rdata_offset_q)
   `ASSERT_KNOWN(IbexDataTypeQKnown, data_type_q)
   `ASSERT(IbexLsuStateValid, ls_fsm_cs inside {
@@ -857,8 +948,21 @@ module ibex_load_store_unit import ibex_pkg::*; import ibex_cheriot_pkg::*; #(
 
   // The first word of a capability access arrives exactly in the states that record its integrity
   // error
-  `ASSERT(IbexCapFirstRespState, data_rvalid_i && (cheriot_enable_i == IbexMuBiOn) |->
+  `ASSERT(IbexCapFirstRespState, data_rvalid && (cheriot_enable_i == IbexMuBiOn) |->
       (cap_rx_fsm_q == CRX_WAIT_RESP1) == (ls_fsm_cs inside {CTX_WAIT_GNT2, CTX_WAIT_RESP}))
+
+  // At most two bus requests (both halves of a split access) are ever outstanding
+  `ASSERT(IbexBusOutstandingMax, bus_outstanding_q <= 2'd2)
+
+  // While a killed request is being cleaned up nothing is requested and nothing is responded
+  `ASSERT(IbexDiscardNoReq, resp_discard |-> !data_req_o && !lsu_req_done_o)
+  `ASSERT(IbexDiscardNoResp, resp_discard |-> !lsu_resp_valid_o && !lsu_rdata_valid_o &&
+      !load_resp_intg_err_o && !store_resp_intg_err_o)
+  `ASSERT(IbexDiscardIdle, discard_q |-> (ls_fsm_cs == IDLE) && (cap_rx_fsm_q == CRX_IDLE) &&
+      !pmp_err_q && !cheriot_err_q)
+
+  // The core only takes an exception for an error response the LSU has signalled
+  `ASSERT(IbexRespErrTakenIsErr, lsu_resp_err_taken_i |-> load_err_o || store_err_o)
 
   // Address must not contain X when request is sent.
   `ASSERT(IbexDataAddrUnknown, data_req_o |-> !$isunknown(data_addr_o))

@@ -152,18 +152,17 @@ module ibex_trvk #(
   // Upstream to Downstream Intercept //
   //////////////////////////////////////
 
-  // Both the downstream port and the alignment store need to handshake for
-  // the stream to advance.
-  stream_fork #(
-    .N_OUP(32'd2)
-  ) u_stream_fork_us2ds (
-    .clk_i,
-    .rst_ni,
-    .valid_i(upstream_req_i),
-    .ready_o(upstream_gnt_o),
-    .valid_o({align_fork_valid, downstream_req_o}),
-    .ready_i({align_fork_ready, downstream_gnt_i})
-  );
+  // Both the downstream port and the alignment store need to handshake for the stream to advance.
+  // They do so in the same cycle: the alignment store is only written with the downstream
+  // handshake. A stream_fork would record a handshake of the alignment store alone and rely on
+  // upstream_req_i staying asserted until the grant. But the LSU withdraws a request that is
+  // killed by an imprecise bus error before its grant (see ibex_load_store_unit). With a fork, the
+  // next request would get the alignment bit of the withdrawn one, which can skip the revocation
+  // check of a capability load. The alignment store is never full on a request (at most two
+  // accesses are outstanding), so this is cycle-identical to the fork otherwise.
+  assign downstream_req_o = upstream_req_i & align_fork_ready;
+  assign align_fork_valid = upstream_req_i & downstream_gnt_i;
+  assign upstream_gnt_o   = upstream_req_i & downstream_gnt_i & align_fork_ready;
 
   // The upstream port and on lookup the revocation bitmap must handshake to advance the stream
   // We use `revbm_req_required` as a section signal here. If there is a bitmap lookup required,
@@ -405,6 +404,8 @@ module ibex_trvk #(
   // Assertions //
   ////////////////
 
+  // The alignment store never holds back a request (see the request handshake above).
+  `ASSERT(AlignStoreReadyOnReq_A, upstream_req_i |-> align_fork_ready)
   // Every delivered response has its alignment information available.
   `ASSERT(AlignValidOnRsp_A, upstream_rvalid_o |-> misalign_flag_out_valid)
   // The downstream response store never overflows.
