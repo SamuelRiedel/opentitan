@@ -111,11 +111,19 @@ module cheriot_wtrc #(
   logic head_w1;
   logic head_cap;
 
+  // The response at the head of the expect FIFO answers a W1 whose W0 matched, so whether it turns
+  // into a tag write depends on the word read
+  logic head_cmp;
+
   // The word read is not the one to be stored
   logic mismatch;
 
-  // The NVM response of a verified W1 becomes its tag write
-  logic tag_wr_req;
+  // The NVM response of a W1 to be compared is taken and held, together with its comparison
+  logic w1_take;
+  logic w1_held_q;
+  logic w1_mismatch_q;
+
+  // The held W1 becomes its tag write
   logic tag_wr_done;
 
   // Response integrity error of the NVM response to a capability store
@@ -140,9 +148,9 @@ module cheriot_wtrc #(
   // A request out of sequence is taken, or presented before W1's tag write
   logic seq_err;
 
-  // Size and source of W1, for the acknowledgement after its tag write
-  logic [top_pkg::TL_SZW-1:0] tag_wr_size_q;
-  logic [top_pkg::TL_AIW-1:0] tag_wr_source_q;
+  // Size and source of the held W1, for its answer after the comparison or its tag write
+  logic [top_pkg::TL_SZW-1:0] w1_size_q;
+  logic [top_pkg::TL_AIW-1:0] w1_source_q;
 
   // Where the tag of the capability is
   meta_addr_t tag_stem;
@@ -177,9 +185,11 @@ module cheriot_wtrc #(
   );
 
   // A capability store becomes a read of the same word. Its data and data integrity are kept.
+  // A W1 to be compared is always taken, as the hold register is free then. No response is taken
+  // while the register holds a W1 or W1's tag write waits for its answer: it waits on this port.
   always_comb begin : proc_connect_tl_req
     tl_h_o         = tl_d_i;
-    tl_h_o.d_ready = !tag_wr && (tag_wr_req ? m_ready_i : tl_d_i.d_ready);
+    tl_h_o.d_ready = !tag_wr && !w1_held_q && (head_cmp || tl_d_i.d_ready);
     if (cap_store_i) begin
       tl_h_o.a_opcode        = tlul_pkg::Get;
       tl_h_o.a_user.cmd_intg = tlul_pkg::get_cmd_intg(tl_h_o);
@@ -216,7 +226,7 @@ module cheriot_wtrc #(
   // Response //
   //////////////
 
-  assign head_cap = exp_rsp_valid && exp_rsp.cap_store && !tag_wr;
+  assign head_cap = exp_rsp_valid && exp_rsp.cap_store && !tag_wr && !w1_held_q;
   assign head_w0  = head_cap && !exp_rsp.upper;
   assign head_w1  = head_cap &&  exp_rsp.upper;
 
@@ -225,8 +235,14 @@ module cheriot_wtrc #(
   assign mismatch = tl_h_i.d_error || exp_rsp.bad ||
                     ({tl_h_i.d_data, tl_h_i.d_user.data_intg} != {exp_rsp.data, exp_rsp.data_intg});
 
-  // W1 sets the tag only if W0 matched as well
-  assign tag_wr_req = head_w1 && !mismatch && w0_ok_q;
+  // W1 sets the tag only if W0 matched as well, so only then does the word read decide between a
+  // tag write and an answer. Such a W1 is taken from the host port into the hold register with the
+  // result of its comparison, and acted on from there one cycle later: the read data arrives late
+  // in the cycle, and no handshake, of this port or of the meta and device ports behind it, may
+  // wait for it. Every other response, also that of a W0 or of a W1 that fails anyway, passes with
+  // its handshake untouched.
+  assign head_cmp = head_w1 && w0_ok_q && !exp_rsp.bad;
+  assign w1_take  = head_cmp && tl_h_i.d_valid;
 
   // The response integrity is recomputed for a capability store, so it is checked first.
   tlul_rsp_intg_chk #(
@@ -236,14 +252,16 @@ module cheriot_wtrc #(
     .err_o(rsp_intg_err)
   );
 
-  // A capability store is answered with an acknowledgement from here: right away if it is W0 or
-  // failed, and once its tag write is issued if it is a verified W1.
+  // A capability store is answered with an acknowledgement from here: right away if it is W0 or a
+  // W1 that fails without a comparison, from the hold register if it is a W1 that mismatched, and
+  // once its tag write is issued if it is a verified W1.
   always_comb begin : proc_own_rsp
     own_rsp          = tlul_pkg::TL_D2H_DEFAULT;
     own_rsp.d_opcode = tlul_pkg::AccessAck;
-    if (tag_wr) begin
-      own_rsp.d_size   = tag_wr_size_q;
-      own_rsp.d_source = tag_wr_source_q;
+    if (tag_wr || w1_held_q) begin
+      own_rsp.d_size   = w1_size_q;
+      own_rsp.d_source = w1_source_q;
+      own_rsp.d_error  = w1_held_q && w1_mismatch_q;
     end else begin
       own_rsp.d_size   = tl_h_i.d_size;
       own_rsp.d_source = tl_h_i.d_source;
@@ -261,15 +279,35 @@ module cheriot_wtrc #(
 
   always_comb begin : proc_connect_tl_rsp
     tl_d_o = tl_h_i;
-    if (tag_wr || head_cap) begin
+    if (tag_wr || w1_held_q || head_cap) begin
       tl_d_o = own_rsp_intg;
     end
-    tl_d_o.d_valid = tag_wr || (tl_h_i.d_valid && !tag_wr_req);
+    tl_d_o.d_valid = tag_wr || (w1_held_q && w1_mismatch_q) ||
+                     (tl_h_i.d_valid && !head_cmp && !w1_held_q);
     tl_d_o.a_ready = tl_h_i.a_ready;
   end
 
   assign rsp_done = tl_d_o.d_valid && tl_d_i.d_ready;
-  assign w1_done  = rsp_done && (tag_wr || head_w1);
+  assign w1_done  = rsp_done && (tag_wr || w1_held_q || head_w1);
+
+  // The hold register takes a W1, and is freed by its tag write or its error answer
+  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_w1_held
+    if (!rst_ni) begin
+      w1_held_q     <= 1'b0;
+      w1_mismatch_q <= 1'b0;
+      w1_size_q     <= '0;
+      w1_source_q   <= '0;
+    end else begin
+      if (w1_take) begin
+        w1_held_q     <= 1'b1;
+        w1_mismatch_q <= mismatch;
+        w1_size_q     <= tl_h_i.d_size;
+        w1_source_q   <= tl_h_i.d_source;
+      end else if (tag_wr_done || (rsp_done && w1_held_q)) begin
+        w1_held_q     <= 1'b0;
+      end
+    end
+  end
 
 
   ///////////////
@@ -280,11 +318,11 @@ module cheriot_wtrc #(
 
   always_comb begin : proc_tag_wr_req
     tl_m_o                  = tlul_pkg::TL_H2D_DEFAULT;
-    tl_m_o.a_valid          = tl_h_i.d_valid && tag_wr_req;
+    tl_m_o.a_valid          = w1_held_q && !w1_mismatch_q;
     tl_m_o.a_opcode         = tlul_pkg::PutFullData;
     tl_m_o.a_size           = WordSize;
     tl_m_o.a_mask           = '1;
-    tl_m_o.a_source         = tl_h_i.d_source;
+    tl_m_o.a_source         = w1_source_q;
     tl_m_o.a_address        = MetaNvmTagBase + (addr_t'(tag_stem.meta_word) << 32'd2);
     tl_m_o.a_user.cmd_intg  = tlul_pkg::get_cmd_intg(tl_m_o);
     tl_m_o.a_user.data_intg = tlul_pkg::get_data_intg(tl_m_o.a_data);
@@ -396,18 +434,6 @@ module cheriot_wtrc #(
     end
   end
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_tag_wr_rsp
-    if (!rst_ni) begin
-      tag_wr_size_q   <= '0;
-      tag_wr_source_q <= '0;
-    end else begin
-      if (tag_wr_done) begin
-        tag_wr_size_q   <= tl_h_i.d_size;
-        tag_wr_source_q <= tl_h_i.d_source;
-      end
-    end
-  end
-
 
   ///////////
   // Error //
@@ -417,8 +443,8 @@ module cheriot_wtrc #(
                  (head_cap && rsp_intg_err)                                           ||
                  seq_err;
 
-  // The handshake of the response comes from the NVM or the tag write, the tag only needs the
-  // capability's address, and the expect FIFO is never full.
+  // The handshake of the response comes from the NVM, the hold register or the tag write, the tag
+  // only needs the capability's address, and the expect FIFO is never full.
   logic unused_signals;
   assign unused_signals = ^{own_rsp_intg.a_ready, own_rsp_intg.d_valid, tag_stem.rsvd,
                             exp_req_ready};
@@ -438,6 +464,20 @@ module cheriot_wtrc #(
 
   // Every response taken has its request in the expect FIFO
   `ASSERT(ExpFifoValidOnRsp_A, tl_h_i.d_valid && tl_h_o.d_ready |-> exp_rsp_valid)
+
+  // A held W1 and an issued tag write are never pending together, and no response is taken while
+  // either is: the response behind them waits on the host port.
+  `ASSERT(W1HeldNotTagWr_A, !(w1_held_q && tag_wr))
+  `ASSERT(NoRspTakenWhileHeld_A, w1_held_q || tag_wr |-> !tl_h_o.d_ready)
+
+  // Only the W1 of a capability whose W0 matched is held, and it is taken from the host port, and
+  // popped from the expect FIFO, in the cycle it arrives
+  `ASSERT(W1TakeOnlyCompared_A, w1_take |-> head_w1 && w0_ok_q && tl_h_o.d_ready)
+
+  // A held W1 either issues its tag write or gives its error answer, and keeps it until taken
+  `ASSERT(W1HeldTagWrOrAnswer_A, w1_held_q |-> tl_m_o.a_valid ^ tl_d_o.d_valid)
+  `ASSERT(W1HeldStable_A, w1_held_q && !tag_wr_done && !rsp_done |=>
+                          w1_held_q && $stable(w1_mismatch_q))
 
   // No request is presented between an unanswered W1 and its tag write: the fork could hand its
   // lookup to the meta port before the tag write, and the lookup would take its response.

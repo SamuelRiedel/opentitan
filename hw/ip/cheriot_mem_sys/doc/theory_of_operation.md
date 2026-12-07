@@ -140,6 +140,18 @@ NVM's response:
 A capability store that fails leaves the tag as it was and changes nothing else. Its answer is a
 bus error, never an alert: software can store anything to the NVM.
 
+Only the response to the W1 of a capability whose W0 matched has a handshake that depends on the
+word read, as the comparison decides between the tag write and an answer. All devices behind the
+core's data port answer on the same host port, and their read data arrives late in the cycle, so
+the WTRC does not let it reach a handshake: it takes such a W1 from the host port as soon as it
+arrives, registers the result of the comparison with W1's size and source, and issues the tag
+write or gives the error answer from that register in the following cycles. It takes no other
+response meantime. The response valid and ready of the host and device ports and the meta port's
+request valid therefore come from flops and the response valids of the devices, never from response
+data or `d_error`. A capability store to the NVM whose W0 matched is answered one cycle later than
+without the register; every other response, that of W0 and of a W1 that fails without a comparison
+included, passes the WTRC with unchanged timing.
+
 A four-state FSM tracks the capability being stored and its address, so that W1 is only verified
 together with the W0 of the same capability:
 
