@@ -5,6 +5,12 @@
 // TL-UL wrapper of the TRVK revocation filter (`cheriot_trvk_core`).
 // Assumes a tagged capability load always arrives downstream as exactly two consecutive,
 // uninterrupted 32-bit responses from a single, in-order requester.
+//
+// Every downstream response is registered before the TRVK core sees it. The core derives the
+// response valid and the bitmap request from the response data, so without the register stage the
+// read data of a cycle would reach the upstream response valid and the bitmap request in the same
+// cycle. With it, every handshake that leaves this module comes from flops, at the cost of one
+// cycle of latency per response; the two-entry stage keeps the full response throughput.
 module cheriot_trvk_tlul #(
   // The number of outstanding TL transaction the IP supports
   parameter int unsigned NumOutstanding     = 32'd4,
@@ -49,6 +55,20 @@ module cheriot_trvk_tlul #(
   localparam int unsigned                WordSizeInt = $clog2(top_pkg::TL_DBW);
   localparam logic [top_pkg::TL_SZW-1:0] WordSize    = top_pkg::TL_SZW'(WordSizeInt);
 
+  // Downstream response payload as held by the response register stage: the TL-UL D channel
+  // without its handshake, and the capability tag that comes with it
+  typedef struct packed {
+    tlul_pkg::tl_d_op_e         d_opcode;
+    logic [2:0]                 d_param;
+    logic [top_pkg::TL_SZW-1:0] d_size;
+    logic [top_pkg::TL_AIW-1:0] d_source;
+    logic [top_pkg::TL_DIW-1:0] d_sink;
+    logic [top_pkg::TL_DW-1:0]  d_data;
+    tlul_pkg::tl_d_user_t       d_user;
+    logic                       d_error;
+    logic                       tag;
+  } ds_rsp_t;
+
 
   /////////////
   // Signals //
@@ -78,6 +98,12 @@ module cheriot_trvk_tlul #(
   // Downstream tag, dropped on an errored response
   logic downstream_tag;
 
+  // Downstream response register stage
+  logic    ds_rsp_wready;
+  ds_rsp_t ds_rsp_in;
+  ds_rsp_t ds_rsp_q;
+  logic    ds_rsp_valid_q;
+
 
   //////////////////////////
   // Protocol-Independent //
@@ -103,9 +129,9 @@ module cheriot_trvk_tlul #(
     .downstream_req_valid_o (us2ds_fork_valid),
     .downstream_req_ready_i (downstream_tl_i.a_ready),
     .downstream_tag_o,
-    .downstream_rsp_valid_i (downstream_tl_i.d_valid),
+    .downstream_rsp_valid_i (ds_rsp_valid_q),
     .downstream_rsp_ready_o (ds2us_join_ready),
-    .downstream_rsp_data_i  (downstream_tl_i.d_data),
+    .downstream_rsp_data_i  (ds_rsp_q.d_data),
     .downstream_tag_i       (downstream_tag),
     .revbm_req_valid_o      (revbm_req_valid),
     .revbm_req_ready_i      (revbm_tl_i.a_ready),
@@ -119,22 +145,73 @@ module cheriot_trvk_tlul #(
   );
 
 
+  /////////////////////////////////////
+  // Downstream Response Registering //
+  /////////////////////////////////////
+
+  assign ds_rsp_in = '{
+    d_opcode: downstream_tl_i.d_opcode,
+    d_param:  downstream_tl_i.d_param,
+    d_size:   downstream_tl_i.d_size,
+    d_source: downstream_tl_i.d_source,
+    d_sink:   downstream_tl_i.d_sink,
+    d_data:   downstream_tl_i.d_data,
+    d_user:   downstream_tl_i.d_user,
+    d_error:  downstream_tl_i.d_error,
+    tag:      downstream_tag_i
+  };
+
+  // Not pass-through, so the core only ever sees a registered response and its ready only reaches
+  // the downstream port through the stage. Two entries accept a response every cycle while the
+  // core takes one every cycle. The core also holds the stage's head while it waits for a bitmap
+  // lookup; the downstream port is then back-pressured, as it was by the core directly before.
+  prim_fifo_sync #(
+    .Width($bits(ds_rsp_t)),
+    .Pass(1'b0),
+    .Depth(32'd2),
+    .NeverClears(1'b1),
+    .Secure(1'b0)
+  ) u_prim_fifo_sync_ds_rsp (
+    .clk_i,
+    .rst_ni,
+    .clr_i   (1'b0),
+    .wvalid_i(downstream_tl_i.d_valid),
+    .wready_o(ds_rsp_wready),
+    .wdata_i (ds_rsp_in),
+    .rvalid_o(ds_rsp_valid_q),
+    .rready_i(ds2us_join_ready),
+    .rdata_o (ds_rsp_q),
+    .full_o  (),
+    .depth_o (),
+    .err_o   ()
+  );
+
+
   //////////////////////////////////////
   // Upstream to Downstream Intercept //
   //////////////////////////////////////
 
   // An errored response carries no capability: its word is neither stored as the pointer nor
   // looked up, and it is returned untagged.
-  assign downstream_tag = downstream_tag_i && !downstream_tl_i.d_error;
+  assign downstream_tag = ds_rsp_q.tag && !ds_rsp_q.d_error;
 
-  // Forward TL payload between upstream and downstream, only intercept handshaking
+  // Forward the TL request payload downstream and the registered response payload upstream, only
+  // intercept handshaking
   always_comb begin : proc_tl_us_ds_connect
-    downstream_tl_o         = upstream_tl_i;
-    upstream_tl_o           = downstream_tl_i;
-    upstream_tl_o.a_ready   = us2ds_ready;
-    upstream_tl_o.d_valid   = ds2us_valid;
-    downstream_tl_o.a_valid = us2ds_fork_valid;
-    downstream_tl_o.d_ready = ds2us_join_ready;
+    downstream_tl_o          = upstream_tl_i;
+    upstream_tl_o            = tlul_pkg::TL_D2H_DEFAULT;
+    upstream_tl_o.d_opcode   = ds_rsp_q.d_opcode;
+    upstream_tl_o.d_param    = ds_rsp_q.d_param;
+    upstream_tl_o.d_size     = ds_rsp_q.d_size;
+    upstream_tl_o.d_source   = ds_rsp_q.d_source;
+    upstream_tl_o.d_sink     = ds_rsp_q.d_sink;
+    upstream_tl_o.d_data     = ds_rsp_q.d_data;
+    upstream_tl_o.d_user     = ds_rsp_q.d_user;
+    upstream_tl_o.d_error    = ds_rsp_q.d_error;
+    upstream_tl_o.a_ready    = us2ds_ready;
+    upstream_tl_o.d_valid    = ds2us_valid;
+    downstream_tl_o.a_valid  = us2ds_fork_valid;
+    downstream_tl_o.d_ready  = ds_rsp_wready;
   end
 
 
