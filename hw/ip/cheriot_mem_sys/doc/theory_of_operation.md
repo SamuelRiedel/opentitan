@@ -164,25 +164,34 @@ one, and `NoReqBeforeTagWr_A` asserts it.
 ### RMW Filter
 
 Because tags are bit-granular, a tag write cannot be a plain TL-UL write. The RMW filter turns each
-access into meta SRAM traffic with a four-state FSM:
+access into meta SRAM traffic with a five-state FSM:
 
 | State | Behaviour |
 |-------|-----------|
 | `Passthrough`  | A read is forwarded and the tag bit is picked out of the response word. A write is turned into a `Get` of the meta word and the FSM advances to `Fill`. |
-| `Fill`         | The meta word arrives. If the stored tag bit already equals the tag to be written, the read response is converted into an `AccessAck` towards the core and the FSM returns to `Passthrough`. Otherwise the word is captured, the bit is modified, and the FSM advances. |
-| `WriteBackReq` | The modified word is written back with `PutFullData` and freshly computed command and data integrity. |
+| `Fill`         | The meta word response arrives and is always taken and captured. If the stored tag bit already equals the tag to be written, or the response carries `d_error`, the FSM advances to `SkipAck`, else to `WriteBackReq`. |
+| `SkipAck`      | The captured read response is converted into an `AccessAck` towards the core and the FSM returns to `Passthrough`. |
+| `WriteBackReq` | The captured word with the tag bit modified is written back with `PutFullData` and freshly computed command and data integrity. |
 | `WriteBackAck` | The write response is forwarded to the core and the FSM returns to `Passthrough`. |
 
 Skipping the write-back is the common case and keeps pressure off the shared meta SRAM: it costs one
 meta SRAM read per 32-bit store, and a read plus a write only when the tag actually changes.
+
+The meta SRAM delivers its read data late in the cycle, so the write-back decision, which depends on
+the response's data and `d_error`, only selects the next state: no handshake of the filter depends
+on the payload of a meta SRAM response in the cycle it arrives. A tag update that skips the
+write-back is therefore answered one cycle after its meta word arrives, and the filter takes the
+next request one cycle later than it would if it answered in the arrival cycle. A tag update that
+writes back is not delayed, as its write is issued in the cycle after the meta word arrives either
+way. Reads are not affected.
 
 The filter checks the response integrity and response data integrity of every meta SRAM response
 and separately reports `d_error`.
 
 The filter holds the state of a single operation, so it takes a new request only while no
 operation is unanswered, or in the cycle a read is answered. This keeps back-to-back reads at one
-per cycle, at the cost of a combinational path from a meta SRAM response to the acceptance of the
-next request. The meta SRAM reads and writes it issues for a write carry the requester's
+per cycle, at the cost of a combinational path from the valid of a meta SRAM response to the
+acceptance of the next request. The meta SRAM reads and writes it issues for a write carry the requester's
 `a_source`, so every answer returns to the tag filter that sent the request.
 
 The RMW filter serves two tag filters, the core's and the revocation engine's: a `cheriot_socket_m1`
@@ -370,7 +379,10 @@ a request propagates combinationally from `cored_tl_d` through the tag filter, t
 `meta_sram_tl`, and the response propagates back the same way. The revocation engine's tag filter
 joins the same path at the `cheriot_socket_m1`, and its TRVK filter reaches `meta_sram_tl` through
 its own access checker. This keeps the latency overhead of CHERIoT mode at zero cycles for reads,
-but places the meta SRAM path on the critical path.
+but places the meta SRAM path on the critical path. The RMW filter decides on a tag write-back from
+registered meta data only, so a write whose tag is unchanged waits one cycle in its `SkipAck` state
+(see [RMW Filter](#rmw-filter)) and its tag answer, joined with the data answer, arrives a cycle
+after the meta word.
 
 The design provisions optional pipeline cuts in front of the access checkers to break that path, at
 the cost of two extra cycles per meta SRAM access. They are not implemented yet.
