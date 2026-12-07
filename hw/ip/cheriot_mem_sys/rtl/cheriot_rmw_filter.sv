@@ -36,11 +36,12 @@ module cheriot_rmw_filter (
   localparam int unsigned RspIntgPadding = tlul_pkg::D2HRspMaxWidth -
                                            $bits(tlul_pkg::tl_d2h_rsp_intg_t);
 
-  typedef enum logic [1:0] {
-    Passthrough  = 2'h0,
-    Fill         = 2'h1,
-    WriteBackReq = 2'h2,
-    WriteBackAck = 2'h3
+  typedef enum logic [2:0] {
+    Passthrough  = 3'h0,
+    Fill         = 3'h1,
+    WriteBackReq = 3'h2,
+    WriteBackAck = 3'h3,
+    SkipAck      = 3'h4
   } bit_rmw_state_e;
 
 
@@ -76,13 +77,16 @@ module cheriot_rmw_filter (
   // Source of the request, answered on the write-back
   logic [top_pkg::TL_AIW-1:0] source_q;
 
-  // We need to store the word read before writing it back modified
-  logic [31:0] word_q;
+  // The meta word response of a tag update, captured before deciding on the write-back: its word
+  // is written back modified, or the response itself answers the host when the write-back is
+  // skipped.
+  tlul_pkg::tl_d2h_t fill_rsp_q;
+  logic              unused_fill_rsp_q;
 
   // Helper signals
   logic tag_up_to_date;
   logic skip_write_back;
-  logic update_word;
+  logic capture_fill;
   logic req_done;
   logic read_free;
 
@@ -99,7 +103,9 @@ module cheriot_rmw_filter (
   // We can skip the write back operation if the tag to be written matches the current state
   assign tag_up_to_date = tl_d_i.d_data[bit_sel_q] == tag_q;
 
-  // An errored metadata read must never be written back.
+  // An errored metadata read must never be written back. The decision only selects the next
+  // state: the meta word arrives late in the cycle, so no handshake may depend on it in the cycle
+  // it arrives.
   assign skip_write_back = tag_up_to_date || tl_d_i.d_error;
 
   // A host request is taken
@@ -127,7 +133,7 @@ module cheriot_rmw_filter (
     ack_write_back = 1'b0;
 
     is_read_d      = 1'b0;
-    update_word    = 1'b0;
+    capture_fill   = 1'b0;
 
     unique case(state_q)
 
@@ -146,23 +152,24 @@ module cheriot_rmw_filter (
         end
       end
 
-      // In fill, we check whether the read data matches the capability bit we intend to write. If
-      // so, we can omit the write back and return back to pass-through. If not, we have to do
-      // the modification followed by the write back.
+      // In fill, the meta word read is always accepted and captured, whatever it holds, so that
+      // the handshakes of this cycle do not depend on the late meta SRAM read data; only the next
+      // state does. If the word already holds the capability bit we intend to write, or the read
+      // failed, the write back is omitted and the captured response answers the host in the next
+      // cycle. If not, we have to do the modification followed by the write back.
       Fill: begin
+        ack_fill = 1'b1;
         if(tl_d_i.d_valid) begin
-          // We don't have to do anything more
-          if(skip_write_back) begin
-            ack_skip = 1'b1;
-            if(tl_h_i.d_ready) begin
-              state_d = Passthrough;
-            end
-          // An update of the SRAM state is required
-          end else begin
-            ack_fill    = 1'b1;
-            update_word = 1'b1;
-            state_d     = WriteBackReq;
-          end
+          capture_fill = 1'b1;
+          state_d      = skip_write_back ? SkipAck : WriteBackReq;
+        end
+      end
+
+      // We don't have to do anything more than to answer the host with the captured response.
+      SkipAck: begin
+        ack_skip = 1'b1;
+        if(tl_h_i.d_ready) begin
+          state_d = Passthrough;
         end
       end
 
@@ -205,17 +212,20 @@ module cheriot_rmw_filter (
     end
   end
 
-  // This enable FF, stores the current state before the modification in the fill state should an
-  // update be required.
-  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_word_store
+  // This enable FF stores the meta word response accepted in the fill state, for the write back
+  // or the skip answer.
+  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_fill_rsp_store
     if(!rst_ni) begin
-      word_q <= '0;
+      fill_rsp_q <= '0;
     end else begin
-      if (update_word) begin
-        word_q <= tl_d_i.d_data;
+      if (capture_fill) begin
+        fill_rsp_q <= tl_d_i;
       end
     end
   end
+
+  // The skip answer takes its handshakes and opcode from the FSM, not from the stored response
+  assign unused_fill_rsp_q = ^{fill_rsp_q.d_valid, fill_rsp_q.d_opcode, fill_rsp_q.a_ready};
 
   // This synchronously clearable, enable FF, stores the state of an ongoing read transaction.
   // It is set on handshaking a host read request, with priority, as that can happen in the cycle
@@ -301,7 +311,7 @@ module cheriot_rmw_filter (
       tl_d_o.a_opcode                    = tlul_pkg::PutFullData;
       tl_d_o.a_size                      = 'd2;
       tl_d_o.a_mask                      = '1;
-      tl_d_o.a_data                      = word_q;
+      tl_d_o.a_data                      = fill_rsp_q.d_data;
       tl_d_o.a_data[bit_sel_q]           = tag_q;
       tl_d_o.a_user.cmd_intg             = tlul_pkg::get_cmd_intg(tl_d_o);
       tl_d_o.a_user.data_intg            = tlul_pkg::get_data_intg(tl_d_o.a_data);
@@ -316,15 +326,16 @@ module cheriot_rmw_filter (
       tag_h_o         = tl_d_i.d_data[bit_sel_q] && !tl_d_i.d_error;
 
     // We have translated a write request into a read request to inquire the state of the
-    // tag word. Checking the capability bit, we notice that we don't have to perform an update.
-    // We thus translate the read response from the meta device into a write response.
+    // tag word. Checking the capability bit, we noticed that we don't have to perform an update.
+    // We thus translate the captured read response from the meta device into a write response.
     end else if(ack_skip) begin
+      tl_h_o          = fill_rsp_q;
       tl_h_o.d_opcode = tlul_pkg::AccessAck;
-      tl_d_o.d_ready  = tl_h_i.d_ready;
       tl_h_o.d_valid  = 1'b1;
+      tl_h_o.a_ready  = 1'b0;
 
-    // When performing a fill and update, we need to acknowledge the downstream device transaction
-    // without acknowledging the host's response.
+    // When performing a fill, we need to acknowledge the downstream device transaction without
+    // acknowledging the host's response.
     end else if(ack_fill) begin
       tl_d_o.d_ready  = 1'b1;
 
@@ -396,5 +407,21 @@ module cheriot_rmw_filter (
 
   // A read-modify-write cannot be interrupted: `a_ready` is only granted in `Passthrough`.
   `ASSERT(NoRequestDuringRmw_A, (tl_h_i.a_valid && tl_h_o.a_ready) |-> state_q == Passthrough)
+
+  // The meta word read of a tag update is taken in the cycle it arrives, without waiting for the
+  // host, and the host is not answered in that cycle.
+  `ASSERT(FillRspAccepted_A, state_q == Fill |-> tl_d_o.d_ready && !tl_h_o.d_valid)
+
+  // The skip answer comes from the captured response and is held until the host takes it. Nothing
+  // is outstanding at the device meanwhile.
+  `ASSERT(SkipAckValid_A, state_q == SkipAck |-> tl_h_o.d_valid && !tl_d_o.d_ready &&
+                                                 !tl_d_o.a_valid && !tl_d_i.d_valid)
+  `ASSERT(SkipAckStable_A, state_q == SkipAck && !tl_h_i.d_ready |=>
+                           state_q == SkipAck && $stable(fill_rsp_q))
+
+  // The write back and the skip answer only follow a captured meta word read
+  `ASSERT(DecisionAfterFill_A, (state_q != SkipAck && state_d == SkipAck) ||
+                               (state_q != WriteBackReq && state_d == WriteBackReq) |->
+                               state_q == Fill && capture_fill)
 
 endmodule
