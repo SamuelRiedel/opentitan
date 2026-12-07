@@ -6,6 +6,17 @@
 
 // Assumes a tagged capability load always arrives downstream as exactly two consecutive,
 // uninterrupted 32-bit responses from a single, in-order requester.
+//
+// Which response may need a revocation lookup is decided from the request, not from the response
+// data: the Ibex LSU sets the request tag on both word reads of a capability load and on no other
+// read (ordinary loads clear it, capability stores are writes, and with CHERIoT disabled there are
+// no capability accesses). The upper word (address bit 2 set) of a capability load
+// carries the metadata the lookup needs, so it is always captured into a holding register in its
+// arrival cycle instead of being passed upstream. The next cycle decides on the registered copy
+// whether a lookup is needed, then passes the word upstream either right away or together with
+// the lookup response. Every other response passes through with zero latency. Thus neither the
+// upstream response valid nor the bitmap request depends combinationally on the read data, at the
+// cost of one cycle per capability load.
 module ibex_trvk #(
   // The number of outstanding transaction the IP supports
   parameter int unsigned NumOutstanding     = 32'd4,
@@ -93,19 +104,25 @@ module ibex_trvk #(
     logic        err;
   } ds_rsp_t;
 
+  // Request-time information recorded for every outstanding request, in request order
+  typedef struct packed {
+    logic hold;     // Upper word of a capability load: held for the lookup decision
+    logic misalign; // Address bit 2: upper word of a 64-bit-aligned pair
+  } req_info_t;
+
 
   /////////////
   // Signals //
   /////////////
 
-  // Signals connecting the request to the alignment store.
-  logic align_fork_valid;
-  logic align_fork_ready;
+  // Signals connecting the request to the request information store.
+  logic      align_fork_valid;
+  logic      align_fork_ready;
+  req_info_t req_info_in;
 
-  // Alignment store output
-  logic misalign_flag_out;
-  logic misalign_flag_out_valid;
-  logic misalign_flag_out_ready;
+  // Request information store output, belongs to the oldest response not yet popped
+  req_info_t req_info_out;
+  logic      req_info_out_valid;
 
   // Pointer store signals
   logic [31:0] ptr_storage_q;
@@ -116,9 +133,21 @@ module ibex_trvk #(
   ds_rsp_t downstream_rsp_in;
   ds_rsp_t downstream_rsp_out;
   logic    downstream_rsp_out_valid;
-  logic    downstream_rsp_out_ready;
   logic    downstream_rsp_wready;
   logic    unused_downstream_rsp_wready;
+
+  // The oldest response leaves the store, either upstream or into the holding register
+  logic    rsp_pop;
+  logic    rsp_pass;
+
+  // Holding register for the upper word of a capability load
+  ds_rsp_t held_rsp_q;
+  logic    held_valid_q;
+  logic    held_capture;
+  logic    held_release;
+
+  // The response presented upstream
+  ds_rsp_t upstream_rsp;
 
   // Base (address) calculation
   cap_meta_t    cap_meta;
@@ -140,7 +169,6 @@ module ibex_trvk #(
 
   // Revocation bitmap signals
   logic revbm_req_required;
-  logic revbm_rsp_ready;
   logic revbm_outstanding_q;
   logic revbm_revoked;
 
@@ -152,7 +180,7 @@ module ibex_trvk #(
   // Upstream to Downstream Intercept //
   //////////////////////////////////////
 
-  // Both the downstream port and the alignment store need to handshake for
+  // Both the downstream port and the request information store need to handshake for
   // the stream to advance.
   stream_fork #(
     .N_OUP(32'd2)
@@ -165,38 +193,36 @@ module ibex_trvk #(
     .ready_i({align_fork_ready, downstream_gnt_i})
   );
 
-  // The upstream port and on lookup the revocation bitmap must handshake to advance the stream
-  // We use `revbm_req_required` as a section signal here. If there is a bitmap lookup required,
-  // this signal gets asserted beyond the request handshake completion until the response arrives.
-  stream_join_dynamic #(
-    .N_INP(32'd2)
-  ) u_stream_join_dynamic_ds2us (
-    .inp_valid_i({revbm_rvalid_i,     downstream_rsp_out_valid}),
-    .inp_ready_o({revbm_rsp_ready,    downstream_rsp_out_ready}),
-    .sel_i      ({revbm_req_required, 1'b1                    }),
-    .oup_valid_o(upstream_rvalid_o),
-    .oup_ready_i(1'b1)
-  );
-
   // Forward OBI payload between upstream and downstream
   assign downstream_we_o         = upstream_we_i;
   assign downstream_be_o         = upstream_be_i;
   assign downstream_addr_o       = upstream_addr_i;
   assign downstream_wdata_o      = upstream_wdata_i;
   assign downstream_wdata_intg_o = upstream_wdata_intg_i;
-  assign upstream_rdata_o        = downstream_rsp_out.data;
-  assign upstream_rdata_intg_o   = downstream_rsp_out.intg;
-  assign upstream_err_o          = downstream_rsp_out.err;
+  assign upstream_rdata_o        = upstream_rsp.data;
+  assign upstream_rdata_intg_o   = upstream_rsp.intg;
+  assign upstream_err_o          = upstream_rsp.err;
 
   // Forward upstream to downstream CHERIoT tag without changes
   assign downstream_tag_o = upstream_tag_i;
 
-  // Tag handling; always return tag except if we do a revocation bitmap lookup
-  assign upstream_tag_o = (revbm_rvalid_i ? !revbm_revoked : 1'b1) & downstream_rsp_out.tag;
+  // Tag handling; always return tag except if we do a revocation bitmap lookup. A bitmap response
+  // only arrives while the held word is presented upstream (see `RevbmRspOnlyWhenOutstanding_A`).
+  assign upstream_tag_o = (revbm_rvalid_i ? !revbm_revoked : 1'b1) & upstream_rsp.tag;
 
-  // 64-bit alignment store
+  // Ibex requests both words of a capability load as reads with the request tag set, and only
+  // those. The upper word is the second response of the pair and carries the metadata.
+  assign req_info_in = '{
+    hold:     !upstream_we_i && upstream_tag_i && upstream_addr_i[2],
+    misalign: upstream_addr_i[2]
+  };
+
+  // Request information store. Entries are consumed in response order when the response leaves
+  // the response store, so the head always belongs to the oldest response not yet popped. The
+  // store is not pass-through: a response arrives at the earliest one cycle after its request, so
+  // the head always comes from flops.
   prim_fifo_sync #(
-    .Width(32'd1),
+    .Width($bits(req_info_t)),
     .Pass(1'b0),
     .Depth(NumOutstanding),
     .NeverClears(1'b1),
@@ -207,17 +233,14 @@ module ibex_trvk #(
     .clr_i   (1'b0),
     .wvalid_i(align_fork_valid),
     .wready_o(align_fork_ready),
-    .wdata_i (upstream_addr_i[2]),
-    .rvalid_o(misalign_flag_out_valid),
-    .rready_i(misalign_flag_out_ready),
-    .rdata_o (misalign_flag_out),
+    .wdata_i (req_info_in),
+    .rvalid_o(req_info_out_valid),
+    .rready_i(rsp_pop),
+    .rdata_o (req_info_out),
     .full_o  (),
     .depth_o (),
     .err_o   ()
   );
-
-  // Element is consumed, if upstream handshakes response
-  assign misalign_flag_out_ready = upstream_rvalid_o;
 
 
   ///////////////////
@@ -226,30 +249,34 @@ module ibex_trvk #(
 
   // Pointer valid store. Pointer, `ptr` refers here to the lower word of a capability, which
   // corresponds to the C pointer. The 32-bit OBI interconnect first passes the pointer, which
-  // is stored in `ptr_storage_q` with a valid signal in `ptr_storage_valid_q`.
+  // is stored in `ptr_storage_q` with a valid signal in `ptr_storage_valid_q`. The lower word
+  // passes upstream without delay, so the pointer is in place when the upper word is decided.
 
   // Pointer buffer could be filled iff tag valid & 64-bit aligned.
-  assign ptr_storage_enable = downstream_rsp_out.tag && !misalign_flag_out &&
-                            misalign_flag_out_valid;
+  assign ptr_storage_enable = downstream_rsp_out.tag && !req_info_out.misalign &&
+                              req_info_out_valid;
 
   // Pointer store
   always_ff @(posedge clk_i or negedge rst_ni) begin : proc_pointer_store
     if(!rst_ni) begin
       ptr_storage_q <= '0;
     end else begin
-      if (misalign_flag_out_ready && ptr_storage_enable) begin
+      if (rsp_pass && ptr_storage_enable) begin
         ptr_storage_q <= downstream_rsp_out.data;
       end
     end
   end
 
-  // Pointer valid store
+  // Pointer valid store. It must stay valid while the upper word is held (nothing passes upstream
+  // then) and is dropped when the held word leaves, as the original upper word handshake did.
   always_ff @(posedge clk_i or negedge rst_ni) begin : proc_pointer_valid_store
     if(!rst_ni) begin
       ptr_storage_valid_q <= 1'b0;
     end else begin
-      if (misalign_flag_out_ready) begin
+      if (rsp_pass) begin
         ptr_storage_valid_q <= ptr_storage_enable;
+      end else if (held_release) begin
+        ptr_storage_valid_q <= 1'b0;
       end
     end
   end
@@ -266,7 +293,11 @@ module ibex_trvk #(
     err:  downstream_err_i
   };
 
-  // downstream response store
+  // Downstream response store. Pass-through, so a response that is not held goes upstream in its
+  // arrival cycle. It buffers the responses that arrive while an older word is held. A response
+  // only leaves it together with its request information entry, and a request is only accepted if
+  // that store has room, so at most NumOutstanding responses can be in here and it never overflows
+  // (the held word has left both stores already).
   prim_fifo_sync #(
     .Width($bits(ds_rsp_t)),
     .Pass(1'b1),
@@ -281,23 +312,66 @@ module ibex_trvk #(
     .wready_o(downstream_rsp_wready),
     .wdata_i (downstream_rsp_in),
     .rvalid_o(downstream_rsp_out_valid),
-    .rready_i(downstream_rsp_out_ready),
+    .rready_i(!held_valid_q),
     .rdata_o (downstream_rsp_out),
     .full_o  (),
     .depth_o (),
     .err_o   ()
   );
 
+  // The oldest response leaves the store unless an older word is held, which keeps the responses
+  // in order. Whether it is held is known from its request, never from its data.
+  assign rsp_pop      = downstream_rsp_out_valid && !held_valid_q;
+  assign held_capture = rsp_pop &&  req_info_out.hold;
+  assign rsp_pass     = rsp_pop && !req_info_out.hold;
+
+
+  //////////////////////
+  // Holding Register //
+  //////////////////////
+
+  // The upper word of a capability load is never presented upstream in its arrival cycle. It is
+  // captured here, so the lookup decision and the bitmap request are taken on registered data. The
+  // lower word has already been passed upstream, so the LSU sees the first response of the pair in
+  // time and waits for the second one, as it does during a lookup.
+  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_held_rsp
+    if (!rst_ni) begin
+      held_rsp_q <= '0;
+    end else if (held_capture) begin
+      held_rsp_q <= downstream_rsp_out;
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin : proc_held_valid
+    if (!rst_ni) begin
+      held_valid_q <= 1'b0;
+    end else if (held_capture) begin
+      held_valid_q <= 1'b1;
+    end else if (held_release) begin
+      held_valid_q <= 1'b0;
+    end
+  end
+
+  // The held word leaves with the bitmap response if a lookup was issued, otherwise as soon as it
+  // is known that none is needed, which is the cycle after its capture.
+  assign held_release = held_valid_q &&
+                        (revbm_outstanding_q ? revbm_rvalid_i : !revbm_req_required);
+
+  // A held word goes first, it is older than anything in the response store.
+  assign upstream_rvalid_o = held_release || rsp_pass;
+  assign upstream_rsp      = held_valid_q ? held_rsp_q : downstream_rsp_out;
+
 
   ////////////////////////////////
   // Bitmap Address Calculation //
   ////////////////////////////////
 
+  // Only the held upper word is decoded, it carries all metadata of the capability.
   assign cap_meta = '{
-    base:     downstream_rsp_out.data[8:0],
-    exponent: cheriot_expand_exp(downstream_rsp_out.data[21:18]),
-    otype:    downstream_rsp_out.data[24:22],
-    cperms:   downstream_rsp_out.data[30:25]
+    base:     held_rsp_q.data[8:0],
+    exponent: cheriot_expand_exp(held_rsp_q.data[21:18]),
+    otype:    held_rsp_q.data[24:22],
+    cperms:   held_rsp_q.data[30:25]
   };
 
   // Not all fields are used
@@ -344,15 +418,13 @@ module ibex_trvk #(
   // Bitmap Interface //
   //////////////////////
 
-  // We have loaded valid capability pointer, now we see valid metadata, not a sealing cap,
-  // and are pointing into the revocation bitmap
-  assign revbm_req_required = !is_sealing_cap          && // Not sealing cap
-                              ptr_storage_valid_q      && // The pointer stored is valid
-                              downstream_rsp_out.tag   && // We are looking at a capability
-                              downstream_rsp_out_valid && // The stored response is valid
-                              misalign_flag_out        && // We are on the second word of the cap
-                              misalign_flag_out_valid  && // The latched alignment bits are valid
-                              !revbm_out_of_range;        // We hit the heap range
+  // We have loaded valid capability pointer, now we hold valid metadata, not a sealing cap,
+  // and are pointing into the revocation bitmap. Only flops feed this decision.
+  assign revbm_req_required = !is_sealing_cap     && // Not sealing cap
+                              ptr_storage_valid_q && // The pointer stored is valid
+                              held_rsp_q.tag      && // We are looking at a capability
+                              held_valid_q        && // Upper word of a capability load is held
+                              !revbm_out_of_range;   // We hit the heap range
 
   // Assemble read-only request
   assign revbm_req_o  = revbm_req_required && !revbm_outstanding_q;
@@ -385,12 +457,12 @@ module ibex_trvk #(
     assign revbm_data_intg_error_o   = 1'b0;
   end
 
-  // One outstanding request
+  // One outstanding request; its response releases the held word in the same cycle
   always_ff @(posedge clk_i or negedge rst_ni) begin : proc_rev_req_store
     if(!rst_ni) begin
       revbm_outstanding_q <= 1'b0;
     end else begin
-      if (revbm_rvalid_i && revbm_rsp_ready) begin
+      if (revbm_rvalid_i) begin
         revbm_outstanding_q <= 1'b0;
       end else if (revbm_req_o && revbm_gnt_i) begin
         revbm_outstanding_q <= 1'b1;
@@ -405,12 +477,28 @@ module ibex_trvk #(
   // Assertions //
   ////////////////
 
-  // Every delivered response has its alignment information available.
-  `ASSERT(AlignValidOnRsp_A, upstream_rvalid_o |-> misalign_flag_out_valid)
+  // Every response in the response store has its request information available.
+  `ASSERT(ReqInfoValidOnRsp_A, downstream_rsp_out_valid |-> req_info_out_valid)
   // The downstream response store never overflows.
   `ASSERT(DsRspFifoNoOverflow_A, downstream_rvalid_i |-> downstream_rsp_wready)
   // No unsolicited bitmap response; this is what keeps `upstream_tag_o` safe.
   `ASSERT(RevbmRspOnlyWhenOutstanding_A, revbm_rvalid_i |-> revbm_outstanding_q)
+  // A lookup only ever belongs to a held word, and the word stays held until its response.
+  `ASSERT(RevbmOutstandingOnlyWhenHeld_A, revbm_outstanding_q |-> held_valid_q)
+  `ASSERT(RevbmReqOnlyWhenHeld_A, revbm_req_o |-> held_valid_q)
+  // A word is never captured into an occupied holding register.
+  `ASSERT(HeldNoOverwrite_A, held_capture |-> !held_valid_q)
+  // Only the upper word of a 64-bit-aligned pair is held.
+  `ASSERT(HeldOnlyUpperWord_A, held_capture |-> req_info_out.misalign)
+  // The held word is not presented in its capture cycle, but in the next one unless a lookup is
+  // needed; while it is held nothing younger is presented.
+  `ASSERT(HeldNotOnCapture_A, held_capture |-> !upstream_rvalid_o)
+  `ASSERT(HeldNoLookupNextCycle_A, held_valid_q && !revbm_req_required && !revbm_outstanding_q |->
+                                   upstream_rvalid_o)
+  `ASSERT(HeldInOrder_A, held_valid_q && upstream_rvalid_o |-> held_release && !rsp_pass)
+  // The pointer of the held capability stays in place until the held word has been decided.
+  `ASSERT(PtrStableWhileHeld_A, held_valid_q && !held_release |=>
+                                $stable(ptr_storage_q) && $stable(ptr_storage_valid_q))
   // OBI request stability on the bitmap port.
   `ASSERT(RevbmReqStable_A, revbm_req_o && !revbm_gnt_i |=> revbm_req_o && $stable(revbm_addr_o))
   `ASSERT_INIT(RevBitmapWordAddrWidthRange_A, RevBitmapWordAddrWidth inside {[1:26]})
